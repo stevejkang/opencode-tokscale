@@ -10,6 +10,7 @@
     "tui.ts",
     "src/tui.tsx",
     "src/tokscale.ts",
+    "src/shared-cache.ts",
     "src/types.ts",
     "src/format.ts"
   ],

@@ -7,12 +7,17 @@ import type { TimePeriod, PeriodState, TokscalePluginOptions } from "./types"
 import { TIME_PERIODS, PERIOD_LABELS } from "./types"
 import { formatTokens, formatCost } from "./format"
 import { detectTokscale, fetchPeriodStats, TokscaleNotFoundError } from "./tokscale"
+import { getSharedStats } from "./shared-cache"
 
 const TOKSCALE_BLUE = "#0073FF"
 
 function startTokscale(rawOptions: unknown) {
   const options = (rawOptions as TokscalePluginOptions | undefined) ?? {}
-  const refreshInterval = (options.refreshInterval ?? 60) * 1000
+  // 5s..1 day: the interval also sets the cache freshness window, and setInterval
+  // fires every 1 ms past its 2^31-1 ms limit.
+  const rawInterval = Number(options.refreshInterval ?? 60)
+  const refreshInterval =
+    (Number.isFinite(rawInterval) && rawInterval > 0 ? Math.min(Math.max(rawInterval, 5), 86_400) : 60) * 1000
   const showOpenCodeOnly = options.showOpenCodeOnly ?? true
   const tokenColor = options.tokenColor ?? TOKSCALE_BLUE
   const customCostColor = options.costColor
@@ -43,9 +48,16 @@ function startTokscale(rawOptions: unknown) {
           const setState = signals[period][1]
           setState({ status: "loading", stats: signals[period][0]().stats, error: null })
           try {
-            const stats = await fetchPeriodStats(period, {
-              openCodeOnly: showOpenCodeOnly,
-            })
+            const stats = await getSharedStats(
+              // Half the interval: an instance's own previous result is always stale by its
+              // next tick, while other instances refreshing in the meantime still share it.
+              {
+                key: `${period}-${showOpenCodeOnly ? "opencode" : "all"}`,
+                maxAgeMs: refreshInterval / 2,
+                shareFailure: (err) => !(err instanceof TokscaleNotFoundError),
+              },
+              () => fetchPeriodStats(period, { openCodeOnly: showOpenCodeOnly }),
+            )
             setState({ status: "success", stats, error: null })
           } catch (e) {
             if (e instanceof TokscaleNotFoundError) {
