@@ -169,8 +169,18 @@ describe("getSharedStats", () => {
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
+  it("keeps a live holder's lock through a slow multi-run fetch", async () => {
+    await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 150_000 }))
+    const fetcher = vi.fn().mockResolvedValue(makeStats())
+
+    await expect(
+      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate, maxWaitMs: 300 }, fetcher),
+    ).rejects.toThrow("Timed out waiting")
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
   it("takes over a lock older than the stale threshold even if the pid is alive", async () => {
-    await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 120_000 }))
+    await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 300_000 }))
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
     await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
@@ -405,7 +415,7 @@ describe("getSharedStats", () => {
   it("takes over an unparsable lock whose mtime is stale", async () => {
     const lock = join(dir, "tokscale.lock")
     await writeFile(lock, "not json")
-    const old = new Date(Date.now() - 120_000)
+    const old = new Date(Date.now() - 300_000)
     await utimes(lock, old, old)
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 

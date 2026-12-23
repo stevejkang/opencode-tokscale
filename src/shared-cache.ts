@@ -9,8 +9,9 @@ import { isAbsolute, join } from "path"
 const APP_DIR = "opencode-tokscale"
 // One lock for every key: the goal is a single tokscale scan of opencode.db at a time.
 const LOCK_FILE = "tokscale.lock"
-// Must exceed the tokscale exec timeout so a live holder is never considered stale.
-const STALE_LOCK_MS = 60_000
+// Must exceed a holder's worst-case fetch so a live holder is never taken over:
+// on tokscale v3, three runs of up to 45s each plus a 5s kill grace.
+const STALE_LOCK_MS = 180_000
 const POLL_MS = 200
 // A waiter may sit behind a slow holder and then a stale takeover, so allow twice
 // STALE_LOCK_MS. Giving up throws rather than fetching, to avoid a stampede.

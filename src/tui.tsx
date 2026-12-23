@@ -6,7 +6,7 @@ import { createSignal } from "solid-js"
 import type { TimePeriod, PeriodState, TokscalePluginOptions } from "./types"
 import { TIME_PERIODS, PERIOD_LABELS } from "./types"
 import { formatTokens, formatCost } from "./format"
-import { detectTokscale, fetchAllPeriodStats, isPeriodStatsMap, TokscaleNotFoundError } from "./tokscale"
+import { detectTokscale, fetchAllPeriodStats, isPeriodStatsMap, killRunningTokscale, TokscaleNotFoundError } from "./tokscale"
 import { getSharedStats } from "./shared-cache"
 
 const TOKSCALE_BLUE = "#0073FF"
@@ -84,7 +84,10 @@ function startTokscale(rawOptions: unknown) {
   refresh()
 
   const timer = setInterval(refresh, refreshInterval)
-  const dispose = () => clearInterval(timer)
+  const dispose = () => {
+    clearInterval(timer)
+    killRunningTokscale()
+  }
 
   const renderSidebar = (themeText: ColorInput | undefined, themeMuted: ColorInput | undefined) => {
     const dim = customCostColor ?? themeMuted ?? "#546E7A"

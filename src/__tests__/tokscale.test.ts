@@ -17,15 +17,18 @@ const validReportJson = JSON.stringify(validReport)
 
 vi.mock("child_process", () => ({
   execFile: vi.fn(),
+  spawn: vi.fn(),
 }))
 
-import { execFile } from "child_process"
+import { EventEmitter } from "events"
+import { execFile, spawn, type ChildProcess } from "child_process"
 import {
   detectTokscale,
   fetchAllPeriodStats,
   fetchPeriodStats,
   graphToStats,
   isPeriodStatsMap,
+  killRunningTokscale,
   parseGraphReport,
   periodRanges,
   getVersion,
@@ -38,6 +41,43 @@ import {
 } from "../tokscale"
 
 const mockExecFile = vi.mocked(execFile)
+const mockSpawn = vi.mocked(spawn)
+
+type FakeChild = EventEmitter & { pid: number; stdout: EventEmitter & { setEncoding: ReturnType<typeof vi.fn> }; stderr: EventEmitter; kill: ReturnType<typeof vi.fn> }
+
+function fakeChild(): FakeChild {
+  return Object.assign(new EventEmitter(), {
+    pid: 4242,
+    stdout: Object.assign(new EventEmitter(), { setEncoding: vi.fn() }),
+    stderr: new EventEmitter(),
+    kill: vi.fn(),
+  })
+}
+
+/**
+ * Serve spawn() from the current execFile mock implementation, so the helpers
+ * above configure both detection probes and tokscale runs.
+ */
+function spawnViaExecFile(cmd: string, args: readonly string[], opts: object): ChildProcess {
+  const child = fakeChild()
+  const impl = mockExecFile.getMockImplementation() as Function
+  impl(cmd, args, opts, (error: (Error & { code?: unknown }) | null, stdout: string) => {
+    setTimeout(() => {
+      if (error?.code === "ENOENT") {
+        child.emit("error", error)
+        return
+      }
+      if (error) {
+        child.stderr.emit("data", Buffer.from(error.message))
+        child.emit("close", 1, null)
+        return
+      }
+      child.stdout.emit("data", stdout)
+      child.emit("close", 0, null)
+    })
+  })
+  return child as unknown as ChildProcess
+}
 
 function mockExecFileSuccess(stdout: string) {
   mockExecFile.mockImplementation((_cmd, _args, _opts, cb) => {
@@ -101,6 +141,7 @@ function mockRunners(available: string[], versions: Record<string, string | Erro
 beforeEach(() => {
   vi.clearAllMocks()
   resetDetectionCache()
+  mockSpawn.mockImplementation(spawnViaExecFile as unknown as typeof spawn)
 })
 
 describe("parseVersion", () => {
@@ -214,11 +255,10 @@ describe("runner fallback", () => {
     expect(getVersion()).toEqual([4, 17, 0])
 
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "bunx",
       ["tokscale@latest", "models", "--json", "--today", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -227,11 +267,10 @@ describe("runner fallback", () => {
     expect(await detectTokscale()).toBe(true)
 
     await fetchPeriodStats("week")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "npx",
       ["-y", "tokscale@latest", "models", "--json", "--week", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -242,11 +281,10 @@ describe("runner fallback", () => {
     })
     expect(await detectTokscale()).toBe(true)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "bunx",
       expect.arrayContaining(["tokscale@latest", "models"]),
-      expect.any(Object),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -257,11 +295,10 @@ describe("runner fallback", () => {
     })
     expect(await detectTokscale()).toBe(true)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "npx",
       expect.arrayContaining(["-y", "tokscale@latest", "models"]),
-      expect.any(Object),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -307,11 +344,10 @@ describe("fetchPeriodStats", () => {
 
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000, maxBuffer: 1024 * 1024 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -323,11 +359,10 @@ describe("fetchPeriodStats", () => {
 
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "--opencode"],
-      expect.objectContaining({ timeout: 15000, maxBuffer: 1024 * 1024 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -335,22 +370,20 @@ describe("fetchPeriodStats", () => {
     // No detectTokscale() called → version is null
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "--opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
   it("passes CLI args without client filter when openCodeOnly=false", async () => {
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today", { openCodeOnly: false })
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -388,6 +421,76 @@ describe("fetchPeriodStats", () => {
     const error = Object.assign(new Error("timeout"), { code: "ETIMEDOUT" as unknown as number })
     mockExecFileError(error)
     await expect(fetchPeriodStats("today")).rejects.toThrow()
+  })
+
+  it.skipIf(process.platform === "win32")("kills the whole process group when the run times out", async () => {
+    vi.useFakeTimers()
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      const assertion = expect(result).rejects.toThrow("timed out after 45s")
+      await vi.advanceTimersByTimeAsync(45_000)
+      await assertion
+      expect(kill).toHaveBeenCalledWith(-4242, "SIGTERM")
+    } finally {
+      kill.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("escalates to SIGKILL when the group ignores SIGTERM", async () => {
+    vi.useFakeTimers()
+    mockSpawn.mockReturnValue(fakeChild() as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true)
+    try {
+      const assertion = expect(fetchPeriodStats("today")).rejects.toThrow("timed out")
+      await vi.advanceTimersByTimeAsync(45_000)
+      expect(kill).toHaveBeenLastCalledWith(-4242, "SIGTERM")
+      await vi.advanceTimersByTimeAsync(5_000)
+      await assertion
+      expect(kill).toHaveBeenLastCalledWith(-4242, "SIGKILL")
+    } finally {
+      kill.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("kills in-flight runs on killRunningTokscale", async () => {
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      killRunningTokscale()
+      await expect(result).rejects.toThrow("exited with SIGTERM")
+      expect(kill).toHaveBeenCalledWith(-4242, "SIGTERM")
+    } finally {
+      kill.mockRestore()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("fails when output exceeds the size cap", async () => {
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      child.stdout.emit("data", "x".repeat(1024 * 1024 + 1))
+      await expect(result).rejects.toThrow("output exceeded 1MB")
+    } finally {
+      kill.mockRestore()
+    }
   })
 
   it("throws TokscaleNotFoundError and resets detection cache on ENOENT", async () => {
@@ -533,8 +636,8 @@ describe("fetchAllPeriodStats", () => {
 
     const stats = await fetchAllPeriodStats(undefined, NOW)
 
-    expect(mockExecFile).toHaveBeenCalledTimes(1)
-    expect(mockExecFile.mock.calls[0][1]).toEqual(["graph", "--since", "2026-11-27", "--no-spinner", "-c", "opencode"])
+    expect(mockSpawn).toHaveBeenCalledTimes(1)
+    expect(mockSpawn.mock.calls[0][1]).toEqual(["graph", "--since", "2026-11-27", "--no-spinner", "-c", "opencode"])
     expect(stats.week.totalCost).toBe(15)
   })
 
@@ -546,7 +649,7 @@ describe("fetchAllPeriodStats", () => {
 
     await fetchAllPeriodStats({ openCodeOnly: false }, new Date(2026, 11, 20))
 
-    expect(mockExecFile.mock.calls[0][1]).toEqual(["graph", "--since", "2026-12-01", "--no-spinner"])
+    expect(mockSpawn.mock.calls[0][1]).toEqual(["graph", "--since", "2026-12-01", "--no-spinner"])
   })
 
   it("falls back to one models run per period, sequentially, below v4", async () => {
@@ -567,7 +670,7 @@ describe("fetchAllPeriodStats", () => {
 
     const stats = await fetchAllPeriodStats(undefined, NOW)
 
-    expect(mockExecFile.mock.calls.map((c) => (c[1] as string[])[2])).toEqual(["--today", "--week", "--month"])
+    expect(mockSpawn.mock.calls.map((c) => (c[1] as string[])[2])).toEqual(["--today", "--week", "--month"])
     expect(maxRunning).toBe(1)
     expect(stats.month.totalMessages).toBe(456)
   })

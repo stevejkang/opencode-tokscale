@@ -1,4 +1,4 @@
-import { execFile } from "child_process"
+import { execFile, spawn, type ChildProcess } from "child_process"
 import type { GraphContributionJson, GraphReportJson, ModelReportJson, PeriodStats, PeriodStatsMap, TimePeriod } from "./types"
 import { PERIOD_FLAGS, TIME_PERIODS } from "./types"
 
@@ -98,27 +98,99 @@ function clientArgs(openCodeOnly: boolean | undefined): string[] {
   return version && versionAtLeast(version, [4, 0, 0]) ? ["-c", "opencode"] : ["--opencode"]
 }
 
+const EXEC_TIMEOUT_MS = 45_000
+const KILL_GRACE_MS = 5_000
+const MAX_OUTPUT_CHARS = 1024 * 1024
+
+const running = new Set<ChildProcess>()
+let exitHookInstalled = false
+
+// tokscale is usually a node shim that spawns the native scanner; signal the
+// whole process group so the scanner is not orphaned.
+function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): void {
+  if (process.platform !== "win32" && child.pid) {
+    try {
+      process.kill(-child.pid, signal)
+    } catch {
+      child.kill(signal)
+    }
+    return
+  }
+  child.kill(signal)
+}
+
+// Runs are detached from the terminal, so they no longer get its SIGHUP/SIGINT
+// when opencode exits; kill them on plugin dispose and process exit instead.
+export function killRunningTokscale(): void {
+  for (const child of running) killProcessTree(child)
+}
+
 function runTokscale(args: readonly string[]): Promise<string> {
   const runner = cachedRunner ?? RUNNERS[0]
+  if (!exitHookInstalled) {
+    exitHookInstalled = true
+    process.once("exit", killRunningTokscale)
+  }
 
   return new Promise((resolve, reject) => {
-    execFile(
-      runner.command,
-      [...runner.prefixArgs, ...args],
-      { timeout: 15000, maxBuffer: 1024 * 1024 },
-      (error, stdout) => {
-        if (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            resetDetectionCache()
-            reject(new TokscaleNotFoundError())
-            return
-          }
-          reject(new Error(`tokscale CLI failed: ${error.message}`))
-          return
-        }
-        resolve(String(stdout ?? ""))
-      },
+    const child = spawn(runner.command, [...runner.prefixArgs, ...args], {
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    running.add(child)
+    let stdout = ""
+    let stderr = ""
+    let failure: Error | null = null
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const fail = (error: Error) => {
+      if (failure) return
+      failure = error
+      killProcessTree(child)
+      killTimer = setTimeout(() => {
+        killProcessTree(child, "SIGKILL")
+        running.delete(child)
+        reject(error)
+      }, KILL_GRACE_MS)
+    }
+    const timer = setTimeout(
+      () => fail(new Error(`tokscale CLI failed: timed out after ${EXEC_TIMEOUT_MS / 1000}s`)),
+      EXEC_TIMEOUT_MS,
     )
+
+    child.stdout?.setEncoding("utf8")
+    child.stdout?.on("data", (chunk: string) => {
+      if (failure) return
+      stdout += chunk
+      if (stdout.length > MAX_OUTPUT_CHARS) fail(new Error("tokscale CLI failed: output exceeded 1MB"))
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 2000) stderr += chunk.toString()
+    })
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") {
+        clearTimeout(timer)
+        running.delete(child)
+        resetDetectionCache()
+        reject(new TokscaleNotFoundError())
+        return
+      }
+      fail(new Error(`tokscale CLI failed: ${error.message}`))
+    })
+    child.on("close", (code, signal) => {
+      clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
+      running.delete(child)
+      if (failure) {
+        reject(failure)
+        return
+      }
+      if (code !== 0) {
+        const detail = stderr.trim().slice(0, 200)
+        reject(new Error(`tokscale CLI failed: exited with ${code ?? signal}${detail ? `: ${detail}` : ""}`))
+        return
+      }
+      resolve(stdout)
+    })
   })
 }
 
