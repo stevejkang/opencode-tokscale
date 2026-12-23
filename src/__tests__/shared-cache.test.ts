@@ -32,6 +32,15 @@ function makeStats(fetchedAt = Date.now()): PeriodStats {
   return { totalTokens: 100, totalCost: 1.5, totalMessages: 3, fetchedAt }
 }
 
+function validate(value: unknown): value is PeriodStats {
+  const stats = value as PeriodStats | null
+  return typeof stats?.totalTokens === "number" && typeof stats.totalCost === "number"
+}
+
+function cacheEntry(stats: unknown, fetchedAt = Date.now()): string {
+  return JSON.stringify({ fetchedAt, stats })
+}
+
 describe("resolveCacheDir", () => {
   it("prefers an absolute XDG_CACHE_HOME on every platform", () => {
     expect(resolveCacheDir({ XDG_CACHE_HOME: "/xdg" }, "linux", "/home/u")).toBe(
@@ -78,28 +87,28 @@ describe("getSharedStats", () => {
     const stats = makeStats()
     const fetcher = vi.fn().mockResolvedValue(stats)
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toEqual(stats)
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toEqual(stats)
 
     expect(fetcher).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(await readFile(join(dir, "today.json"), "utf8"))).toEqual({ stats })
+    expect(JSON.parse(await readFile(join(dir, "today.json"), "utf8"))).toEqual({ fetchedAt: expect.any(Number), stats })
     await expect(access(join(dir, "tokscale.lock"))).rejects.toThrow()
   })
 
   it("returns a fresh cached entry without fetching", async () => {
     const stats = makeStats()
-    await writeFile(join(dir, "today.json"), JSON.stringify({ stats }))
+    await writeFile(join(dir, "today.json"), cacheEntry(stats))
     const fetcher = vi.fn()
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toEqual(stats)
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toEqual(stats)
     expect(fetcher).not.toHaveBeenCalled()
   })
 
   it("refetches when the cached entry is older than maxAgeMs", async () => {
-    await writeFile(join(dir, "today.json"), JSON.stringify({ stats: makeStats(Date.now() - 120_000) }))
+    await writeFile(join(dir, "today.json"), cacheEntry(makeStats(), Date.now() - 120_000))
     const fresh = makeStats()
     const fetcher = vi.fn().mockResolvedValue(fresh)
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toEqual(fresh)
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toEqual(fresh)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
@@ -111,7 +120,7 @@ describe("getSharedStats", () => {
     })
 
     const results = await Promise.all(
-      Array.from({ length: 5 }, () => getSharedStats({ key: "week", maxAgeMs: 60_000, cacheDir: dir }, fetcher)),
+      Array.from({ length: 5 }, () => getSharedStats({ key: "week", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)),
     )
 
     expect(fetcher).toHaveBeenCalledTimes(1)
@@ -130,7 +139,7 @@ describe("getSharedStats", () => {
     }
 
     await Promise.all(
-      ["today", "week", "month"].map((key) => getSharedStats({ key, maxAgeMs: 60_000, cacheDir: dir }, fetcher)),
+      ["today", "week", "month"].map((key) => getSharedStats({ key, maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)),
     )
 
     expect(peak).toBe(1)
@@ -140,15 +149,15 @@ describe("getSharedStats", () => {
     await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: 2 ** 22 + 12345, acquiredAt: Date.now() }))
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
   it("refetches when the cached entry is dated in the future", async () => {
-    await writeFile(join(dir, "today.json"), JSON.stringify({ stats: makeStats(Date.now() + 3_600_000) }))
+    await writeFile(join(dir, "today.json"), cacheEntry(makeStats(), Date.now() + 3_600_000))
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
@@ -156,7 +165,7 @@ describe("getSharedStats", () => {
     await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() + 3_600_000 }))
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
@@ -164,7 +173,7 @@ describe("getSharedStats", () => {
     await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 120_000 }))
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
@@ -172,12 +181,12 @@ describe("getSharedStats", () => {
     await writeFile(join(dir, "tokscale.lock"), JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }))
     const published = makeStats()
     setTimeout(async () => {
-      await writeFile(join(dir, "today.json"), JSON.stringify({ stats: published }))
+      await writeFile(join(dir, "today.json"), cacheEntry(published))
       await rm(join(dir, "tokscale.lock"))
     }, 300)
     const fetcher = vi.fn()
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toEqual(
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toEqual(
       published,
     )
     expect(fetcher).not.toHaveBeenCalled()
@@ -190,7 +199,7 @@ describe("getSharedStats", () => {
     })
 
     const results = await Promise.allSettled(
-      Array.from({ length: 4 }, () => getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)),
+      Array.from({ length: 4 }, () => getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)),
     )
 
     expect(fetcher).toHaveBeenCalledTimes(1)
@@ -202,12 +211,12 @@ describe("getSharedStats", () => {
 
   it("retries on a later call after an earlier failure", async () => {
     const fail = vi.fn().mockRejectedValue(new Error("boom"))
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fail)).rejects.toThrow("boom")
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fail)).rejects.toThrow("boom")
     await new Promise((r) => setTimeout(r, 5))
 
     const stats = makeStats()
     const ok = vi.fn().mockResolvedValue(stats)
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, ok)).resolves.toEqual(stats)
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, ok)).resolves.toEqual(stats)
     expect(ok).toHaveBeenCalledTimes(1)
   })
 
@@ -227,7 +236,7 @@ describe("getSharedStats", () => {
     })
 
     await Promise.all(
-      Array.from({ length: 6 }, () => getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)),
+      Array.from({ length: 6 }, () => getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)),
     )
 
     expect(peak).toBe(1)
@@ -241,14 +250,14 @@ describe("getSharedStats", () => {
       return makeStats()
     })
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
 
     expect(await readFile(join(dir, "tokscale.lock"), "utf8")).toBe(successor)
   })
 
   it("leaves no temporary files behind", async () => {
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, vi.fn().mockResolvedValue(makeStats()))
-    await getSharedStats({ key: "week", maxAgeMs: 60_000, cacheDir: dir }, vi.fn().mockRejectedValue(new Error("x"))).catch(
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, vi.fn().mockResolvedValue(makeStats()))
+    await getSharedStats({ key: "week", maxAgeMs: 60_000, cacheDir: dir, validate }, vi.fn().mockRejectedValue(new Error("x"))).catch(
       () => undefined,
     )
 
@@ -256,11 +265,11 @@ describe("getSharedStats", () => {
   })
 
   it("removes the failure marker after a later success", async () => {
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, vi.fn().mockRejectedValue(new Error("x"))).catch(
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, vi.fn().mockRejectedValue(new Error("x"))).catch(
       () => undefined,
     )
     await new Promise((r) => setTimeout(r, 5))
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, vi.fn().mockResolvedValue(makeStats()))
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, vi.fn().mockResolvedValue(makeStats()))
 
     expect(await readdir(dir)).toEqual(["today.json"])
   })
@@ -278,7 +287,7 @@ describe("getSharedStats", () => {
     })
 
     await Promise.all(
-      ["today", "today", "week", "month"].map((key) => getSharedStats({ key, maxAgeMs: 60_000, cacheDir: dir }, fetcher)),
+      ["today", "today", "week", "month"].map((key) => getSharedStats({ key, maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)),
     )
 
     expect(peak).toBe(1)
@@ -298,7 +307,7 @@ describe("getSharedStats", () => {
     const fetcher = vi.fn()
 
     await expect(
-      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, maxWaitMs: 300 }, fetcher),
+      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate, maxWaitMs: 300 }, fetcher),
     ).rejects.toThrow("Timed out waiting for the shared tokscale lock")
 
     expect(fetcher).not.toHaveBeenCalled()
@@ -311,7 +320,7 @@ describe("getSharedStats", () => {
       await new Promise((r) => setTimeout(r, 200))
       throw new Error("not installed here")
     })
-    const options = { key: "today", maxAgeMs: 60_000, cacheDir: dir, shareFailure: () => false }
+    const options = { key: "today", maxAgeMs: 60_000, cacheDir: dir, validate, shareFailure: () => false }
 
     const results = await Promise.allSettled([getSharedStats(options, fetcher), getSharedStats(options, fetcher)])
 
@@ -325,7 +334,7 @@ describe("getSharedStats", () => {
     fsState.openError = Object.assign(new Error("open: i/o error"), { code: "EIO" })
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).rejects.toThrow(
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).rejects.toThrow(
       "link: i/o error",
     )
     expect(fetcher).not.toHaveBeenCalled()
@@ -338,7 +347,7 @@ describe("getSharedStats", () => {
       const fetcher = vi.fn().mockResolvedValue(makeStats())
       await rm(join(dir, "today.json"), { force: true })
 
-      await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toBeDefined()
+      await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toBeDefined()
       expect(fetcher).toHaveBeenCalledTimes(1)
     }
   })
@@ -348,23 +357,23 @@ describe("getSharedStats", () => {
     const fetcher = vi.fn()
 
     await expect(
-      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, maxWaitMs: 300 }, fetcher),
+      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate, maxWaitMs: 300 }, fetcher),
     ).rejects.toThrow("Timed out waiting for the shared tokscale lock")
     expect(fetcher).not.toHaveBeenCalled()
   })
 
   it("treats a cache entry with missing fields as absent", async () => {
-    await writeFile(join(dir, "today.json"), JSON.stringify({ stats: { fetchedAt: Date.now() } }))
+    await writeFile(join(dir, "today.json"), cacheEntry({ fetchedAt: Date.now() }))
     const stats = makeStats()
     const fetcher = vi.fn().mockResolvedValue(stats)
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).resolves.toEqual(stats)
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).resolves.toEqual(stats)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
   it.skipIf(process.platform === "win32")("creates the cache directory and files private to the user", async () => {
     const cacheDir = join(dir, "nested")
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir }, vi.fn().mockResolvedValue(makeStats()))
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir, validate }, vi.fn().mockResolvedValue(makeStats()))
 
     expect((await stat(cacheDir)).mode & 0o777).toBe(0o700)
     expect((await stat(join(cacheDir, "today.json"))).mode & 0o777).toBe(0o600)
@@ -375,7 +384,7 @@ describe("getSharedStats", () => {
     await mkdir(cacheDir, { mode: 0o755 })
     await chmod(cacheDir, 0o755)
 
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir }, vi.fn().mockResolvedValue(makeStats()))
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir, validate }, vi.fn().mockResolvedValue(makeStats()))
 
     expect((await stat(cacheDir)).mode & 0o777).toBe(0o700)
   })
@@ -386,7 +395,7 @@ describe("getSharedStats", () => {
     setTimeout(() => rm(join(dir, "tokscale.lock")), 300)
 
     const started = Date.now()
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
 
     expect(Date.now() - started).toBeGreaterThanOrEqual(250)
     expect(fetcher).toHaveBeenCalledTimes(1)
@@ -401,7 +410,7 @@ describe("getSharedStats", () => {
     const fetcher = vi.fn().mockResolvedValue(makeStats())
 
     const started = Date.now()
-    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)
+    await getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)
 
     expect(fetcher).toHaveBeenCalledTimes(1)
     expect(Date.now() - started).toBeLessThan(150)
@@ -414,7 +423,7 @@ describe("getSharedStats", () => {
     const fetcher = vi.fn().mockResolvedValue(stats)
 
     await expect(
-      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: join(blocker, "sub") }, fetcher),
+      getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: join(blocker, "sub"), validate }, fetcher),
     ).resolves.toEqual(stats)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
@@ -422,7 +431,7 @@ describe("getSharedStats", () => {
   it("releases the lock and rethrows when the fetcher fails", async () => {
     const fetcher = vi.fn().mockRejectedValue(new Error("boom"))
 
-    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir }, fetcher)).rejects.toThrow("boom")
+    await expect(getSharedStats({ key: "today", maxAgeMs: 60_000, cacheDir: dir, validate }, fetcher)).rejects.toThrow("boom")
     await expect(access(join(dir, "tokscale.lock"))).rejects.toThrow()
   })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest"
-import type { ModelReportJson, PeriodStats } from "../types"
+import type { GraphReportJson, ModelReportJson, PeriodStats } from "../types"
 
 const validReport: ModelReportJson = {
   groupBy: "client,model",
@@ -22,7 +22,12 @@ vi.mock("child_process", () => ({
 import { execFile } from "child_process"
 import {
   detectTokscale,
+  fetchAllPeriodStats,
   fetchPeriodStats,
+  graphToStats,
+  isPeriodStatsMap,
+  parseGraphReport,
+  periodRanges,
   getVersion,
   parseModelReport,
   parseVersion,
@@ -434,5 +439,136 @@ describe("reportToStats", () => {
     expect(stats.totalMessages).toBe(456)
     expect(stats.fetchedAt).toBeTypeOf("number")
     expect(stats.fetchedAt).toBeGreaterThan(0)
+  })
+})
+
+function day(date: string, input: number, cost: number, messages: number) {
+  return {
+    date,
+    totals: { tokens: input + 10, cost, messages },
+    tokenBreakdown: { input, output: 4, cacheRead: 3, cacheWrite: 2, reasoning: 1 },
+  }
+}
+
+// 2026-12-03 local: the 7-day window (11-27..12-03) crosses the month start.
+const NOW = new Date(2026, 11, 3, 15, 0, 0)
+
+const graphReport: GraphReportJson = {
+  contributions: [
+    day("2026-11-26", 1000, 100, 100),
+    day("2026-11-27", 1, 1, 1),
+    day("2026-11-30", 10, 2, 2),
+    day("2026-12-01", 100, 4, 4),
+    day("2026-12-03", 1000, 8, 8),
+  ],
+}
+
+describe("periodRanges", () => {
+  it("matches tokscale's --today, --week (last 7 days) and --month windows", () => {
+    expect(periodRanges(NOW)).toEqual({
+      today: { start: "2026-12-03", end: "2026-12-03" },
+      week: { start: "2026-11-27", end: "2026-12-03" },
+      month: { start: "2026-12-01", end: "2026-12-03" },
+    })
+  })
+})
+
+describe("periodRanges across boundaries", () => {
+  it("starts the week in the previous year in early January", () => {
+    expect(periodRanges(new Date(2027, 0, 2)).week).toEqual({ start: "2026-12-27", end: "2027-01-02" })
+    expect(periodRanges(new Date(2027, 0, 2)).month).toEqual({ start: "2027-01-01", end: "2027-01-02" })
+  })
+
+  it("handles February in leap and non-leap years", () => {
+    expect(periodRanges(new Date(2028, 2, 1)).week.start).toBe("2028-02-24")
+    expect(periodRanges(new Date(2027, 2, 1)).week.start).toBe("2027-02-23")
+  })
+})
+
+describe("graphToStats", () => {
+  it("sums input, output and cache tokens per window, excluding reasoning", () => {
+    const stats = graphToStats(graphReport, NOW)
+    expect(stats.today).toMatchObject({ totalTokens: 1009, totalCost: 8, totalMessages: 8 })
+    expect(stats.week).toMatchObject({ totalTokens: 1 + 10 + 100 + 1000 + 4 * 9, totalCost: 15, totalMessages: 15 })
+    expect(stats.month).toMatchObject({ totalTokens: 100 + 1000 + 2 * 9, totalCost: 12, totalMessages: 12 })
+  })
+
+  it("returns zero totals for periods without contributions", () => {
+    const stats = graphToStats({ contributions: [] }, NOW)
+    expect(stats.today).toMatchObject({ totalTokens: 0, totalCost: 0, totalMessages: 0 })
+  })
+})
+
+describe("parseGraphReport", () => {
+  it("rejects empty output, invalid JSON and missing contributions", () => {
+    expect(() => parseGraphReport("")).toThrow()
+    expect(() => parseGraphReport("{oops")).toThrow()
+    expect(() => parseGraphReport(JSON.stringify({ meta: {} }))).toThrow("missing contributions")
+  })
+
+  it("rejects contributions with missing or non-numeric fields", () => {
+    const { cacheWrite: _, ...breakdown } = day("2026-12-03", 1, 1, 1).tokenBreakdown
+    const missing = { ...day("2026-12-03", 1, 1, 1), tokenBreakdown: breakdown }
+    expect(() => parseGraphReport(JSON.stringify({ contributions: [missing] }))).toThrow("unexpected contribution")
+    expect(() => parseGraphReport(JSON.stringify({ contributions: [{ date: "2026-12-03" }] }))).toThrow()
+  })
+})
+
+describe("isPeriodStatsMap", () => {
+  it("requires valid stats for every period", () => {
+    const stats = graphToStats(graphReport, NOW)
+    expect(isPeriodStatsMap(stats)).toBe(true)
+    expect(isPeriodStatsMap({ today: stats.today, week: stats.week })).toBe(false)
+    expect(isPeriodStatsMap(null)).toBe(false)
+    expect(isPeriodStatsMap({ ...stats, today: { ...stats.today, totalCost: NaN } })).toBe(false)
+  })
+})
+
+describe("fetchAllPeriodStats", () => {
+  it("runs a single graph scan on v4+ covering the month and the last 7 days", async () => {
+    mockDetectSequence("tokscale 4.18.0")
+    await detectTokscale()
+    vi.clearAllMocks()
+    mockExecFileSuccess(JSON.stringify(graphReport))
+
+    const stats = await fetchAllPeriodStats(undefined, NOW)
+
+    expect(mockExecFile).toHaveBeenCalledTimes(1)
+    expect(mockExecFile.mock.calls[0][1]).toEqual(["graph", "--since", "2026-11-27", "--no-spinner", "-c", "opencode"])
+    expect(stats.week.totalCost).toBe(15)
+  })
+
+  it("starts the graph at the month start when it precedes the 7-day window", async () => {
+    mockDetectSequence("tokscale 4.18.0")
+    await detectTokscale()
+    vi.clearAllMocks()
+    mockExecFileSuccess(JSON.stringify(graphReport))
+
+    await fetchAllPeriodStats({ openCodeOnly: false }, new Date(2026, 11, 20))
+
+    expect(mockExecFile.mock.calls[0][1]).toEqual(["graph", "--since", "2026-12-01", "--no-spinner"])
+  })
+
+  it("falls back to one models run per period, sequentially, below v4", async () => {
+    mockDetectSequence("tokscale 3.1.3")
+    await detectTokscale()
+    vi.clearAllMocks()
+    let running = 0
+    let maxRunning = 0
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) => {
+      running++
+      maxRunning = Math.max(maxRunning, running)
+      setTimeout(() => {
+        running--
+        ;(cb as Function)(null, validReportJson, "")
+      }, 5)
+      return {} as ReturnType<typeof execFile>
+    })
+
+    const stats = await fetchAllPeriodStats(undefined, NOW)
+
+    expect(mockExecFile.mock.calls.map((c) => (c[1] as string[])[2])).toEqual(["--today", "--week", "--month"])
+    expect(maxRunning).toBe(1)
+    expect(stats.month.totalMessages).toBe(456)
   })
 })

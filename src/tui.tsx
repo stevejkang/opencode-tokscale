@@ -6,7 +6,7 @@ import { createSignal } from "solid-js"
 import type { TimePeriod, PeriodState, TokscalePluginOptions } from "./types"
 import { TIME_PERIODS, PERIOD_LABELS } from "./types"
 import { formatTokens, formatCost } from "./format"
-import { detectTokscale, fetchPeriodStats, TokscaleNotFoundError } from "./tokscale"
+import { detectTokscale, fetchAllPeriodStats, isPeriodStatsMap, TokscaleNotFoundError } from "./tokscale"
 import { getSharedStats } from "./shared-cache"
 
 const TOKSCALE_BLUE = "#0073FF"
@@ -43,34 +43,39 @@ function startTokscale(rawOptions: unknown) {
         }
         return
       }
-      await Promise.allSettled(
-        TIME_PERIODS.map(async (period) => {
-          const setState = signals[period][1]
-          setState({ status: "loading", stats: signals[period][0]().stats, error: null })
-          try {
-            const stats = await getSharedStats(
-              // Half the interval: an instance's own previous result is always stale by its
-              // next tick, while other instances refreshing in the meantime still share it.
-              {
-                key: `${period}-${showOpenCodeOnly ? "opencode" : "all"}`,
-                maxAgeMs: refreshInterval / 2,
-                shareFailure: (err) => !(err instanceof TokscaleNotFoundError),
-              },
-              () => fetchPeriodStats(period, { openCodeOnly: showOpenCodeOnly }),
-            )
-            setState({ status: "success", stats, error: null })
-          } catch (e) {
-            if (e instanceof TokscaleNotFoundError) {
-              setInstalled(false)
-              for (const p of TIME_PERIODS) {
-                signals[p][1]({ status: "not-installed", stats: null, error: null })
-              }
-              return
-            }
-            setState({ status: "error", stats: signals[period][0]().stats, error: String(e) })
+      for (const period of TIME_PERIODS) {
+        signals[period][1]({ status: "loading", stats: signals[period][0]().stats, error: null })
+      }
+      try {
+        const now = new Date()
+        const sinceMidnight = now.getTime() - new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        const all = await getSharedStats(
+          // Half the interval: an instance's own previous result is always stale by its
+          // next tick, while other instances refreshing in the meantime still share it.
+          // Never reuse a result from before local midnight, when the periods roll over.
+          {
+            key: `periods-${showOpenCodeOnly ? "opencode" : "all"}`,
+            maxAgeMs: Math.min(refreshInterval / 2, sinceMidnight),
+            validate: isPeriodStatsMap,
+            shareFailure: (err) => !(err instanceof TokscaleNotFoundError),
+          },
+          () => fetchAllPeriodStats({ openCodeOnly: showOpenCodeOnly }),
+        )
+        for (const period of TIME_PERIODS) {
+          signals[period][1]({ status: "success", stats: all[period], error: null })
+        }
+      } catch (e) {
+        if (e instanceof TokscaleNotFoundError) {
+          setInstalled(false)
+          for (const period of TIME_PERIODS) {
+            signals[period][1]({ status: "not-installed", stats: null, error: null })
           }
-        })
-      )
+          return
+        }
+        for (const period of TIME_PERIODS) {
+          signals[period][1]({ status: "error", stats: signals[period][0]().stats, error: String(e) })
+        }
+      }
     } finally {
       refreshing = false
     }

@@ -2,25 +2,23 @@ import { randomUUID } from "crypto"
 import { chmod, link, mkdir, open, readFile, rename, stat, unlink, writeFile } from "fs/promises"
 import { homedir } from "os"
 import { isAbsolute, join } from "path"
-import type { PeriodStats } from "./types"
 
 // Every opencode instance refreshes on its own timer. Results are shared through
 // a cache file, and a lock file keeps one tokscale scan running across instances.
 
 const APP_DIR = "opencode-tokscale"
-// One lock for all periods on purpose: the goal is a single tokscale scan of
-// opencode.db at a time, so an instance's three periods also run one by one.
+// One lock for every key: the goal is a single tokscale scan of opencode.db at a time.
 const LOCK_FILE = "tokscale.lock"
 // Must exceed the tokscale exec timeout so a live holder is never considered stale.
 const STALE_LOCK_MS = 60_000
 const POLL_MS = 200
-// Any lock is stale after STALE_LOCK_MS, but a waiter may legitimately sit
-// behind a slow holder plus the other periods' runs, so allow twice that before
-// giving up. Giving up throws rather than fetching, to avoid a stampede.
+// A waiter may sit behind a slow holder and then a stale takeover, so allow twice
+// STALE_LOCK_MS. Giving up throws rather than fetching, to avoid a stampede.
 const MAX_WAIT_MS = STALE_LOCK_MS * 2
 
-interface CacheEntry {
-  stats: PeriodStats
+interface CacheEntry<T> {
+  fetchedAt: number
+  stats: T
 }
 
 interface FailureEntry {
@@ -73,14 +71,10 @@ async function readJson<T>(file: string): Promise<T | null> {
   }
 }
 
-async function readCache(file: string): Promise<CacheEntry | null> {
-  const stats = (await readJson<CacheEntry>(file))?.stats
-  const valid =
-    typeof stats?.fetchedAt === "number" &&
-    typeof stats.totalTokens === "number" &&
-    typeof stats.totalCost === "number" &&
-    typeof stats.totalMessages === "number"
-  return valid ? { stats } : null
+async function readCache<T>(file: string, validate: (value: unknown) => value is T): Promise<CacheEntry<T> | null> {
+  const entry = await readJson<{ fetchedAt?: unknown; stats?: unknown }>(file)
+  if (typeof entry?.fetchedAt !== "number" || !validate(entry.stats)) return null
+  return { fetchedAt: entry.fetchedAt, stats: entry.stats }
 }
 
 // Write-then-rename so readers never observe a partially written file.
@@ -207,15 +201,16 @@ async function releaseLock(lockPath: string, owned: LockInfo): Promise<void> {
   if (current?.token === owned.token) await unlink(lockPath).catch(() => undefined)
 }
 
-function isFresh(entry: CacheEntry | null, maxAgeMs: number): entry is CacheEntry {
+function isFresh<T>(entry: CacheEntry<T> | null, maxAgeMs: number): entry is CacheEntry<T> {
   if (entry === null) return false
-  const age = Date.now() - entry.stats.fetchedAt
+  const age = Date.now() - entry.fetchedAt
   return age >= 0 && age < maxAgeMs
 }
 
-export interface SharedStatsOptions {
+export interface SharedStatsOptions<T> {
   key: string
   maxAgeMs: number
+  validate: (value: unknown) => value is T
   cacheDir?: string
   maxWaitMs?: number
   // Return false for errors specific to this instance (e.g. tokscale missing
@@ -236,10 +231,10 @@ function isRelevantFailure(failure: FailureEntry | null, waitStart: number): fai
  * `fetcher` under the cross-process lock and publish the result. Waiters reuse
  * the holder's result, or fail with its error.
  */
-export async function getSharedStats(
-  options: SharedStatsOptions,
-  fetcher: () => Promise<PeriodStats>,
-): Promise<PeriodStats> {
+export async function getSharedStats<T>(
+  options: SharedStatsOptions<T>,
+  fetcher: () => Promise<T>,
+): Promise<T> {
   const dir = options.cacheDir ?? resolveCacheDir()
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -257,7 +252,7 @@ export async function getSharedStats(
   const maxWaitMs = options.maxWaitMs ?? MAX_WAIT_MS
 
   for (;;) {
-    const cached = await readCache(cacheFile)
+    const cached = await readCache(cacheFile, options.validate)
     if (isFresh(cached, options.maxAgeMs)) return cached.stats
 
     const failure = await readJson<FailureEntry>(failureFile)
@@ -269,10 +264,10 @@ export async function getSharedStats(
     if (lock) {
       try {
         // Another instance may have published while we were acquiring.
-        const recheck = await readCache(cacheFile)
+        const recheck = await readCache(cacheFile, options.validate)
         if (isFresh(recheck, options.maxAgeMs)) return recheck.stats
 
-        let stats: PeriodStats
+        let stats: T
         try {
           stats = await fetcher()
         } catch (e) {
@@ -283,7 +278,7 @@ export async function getSharedStats(
           }
           throw e
         }
-        await writeAtomic(cacheFile, { stats }).catch(() => undefined)
+        await writeAtomic(cacheFile, { fetchedAt: Date.now(), stats }).catch(() => undefined)
         await unlink(failureFile).catch(() => undefined)
         return stats
       } finally {

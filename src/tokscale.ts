@@ -1,6 +1,6 @@
 import { execFile } from "child_process"
-import type { ModelReportJson, TimePeriod, PeriodStats } from "./types"
-import { PERIOD_FLAGS } from "./types"
+import type { GraphContributionJson, GraphReportJson, ModelReportJson, PeriodStats, PeriodStatsMap, TimePeriod } from "./types"
+import { PERIOD_FLAGS, TIME_PERIODS } from "./types"
 
 type SemVer = readonly [number, number, number]
 
@@ -92,20 +92,13 @@ export async function detectTokscale(): Promise<boolean> {
   return false
 }
 
-export function fetchPeriodStats(
-  period: TimePeriod,
-  options?: { openCodeOnly?: boolean },
-): Promise<PeriodStats> {
-  const args = ["models", "--json", PERIOD_FLAGS[period], "--no-spinner"]
-  if (options?.openCodeOnly !== false) {
-    const version = getVersion()
-    if (version && versionAtLeast(version, [4, 0, 0])) {
-      args.push("-c", "opencode")
-    } else {
-      args.push("--opencode")
-    }
-  }
+function clientArgs(openCodeOnly: boolean | undefined): string[] {
+  if (openCodeOnly === false) return []
+  const version = getVersion()
+  return version && versionAtLeast(version, [4, 0, 0]) ? ["-c", "opencode"] : ["--opencode"]
+}
 
+function runTokscale(args: readonly string[]): Promise<string> {
   const runner = cachedRunner ?? RUNNERS[0]
 
   return new Promise((resolve, reject) => {
@@ -123,15 +116,132 @@ export function fetchPeriodStats(
           reject(new Error(`tokscale CLI failed: ${error.message}`))
           return
         }
-        try {
-          const report = parseModelReport(stdout as string)
-          resolve(reportToStats(report))
-        } catch (e) {
-          reject(e)
-        }
+        resolve(String(stdout ?? ""))
       },
     )
   })
+}
+
+export async function fetchPeriodStats(
+  period: TimePeriod,
+  options?: { openCodeOnly?: boolean },
+): Promise<PeriodStats> {
+  const stdout = await runTokscale([
+    "models",
+    "--json",
+    PERIOD_FLAGS[period],
+    "--no-spinner",
+    ...clientArgs(options?.openCodeOnly),
+  ])
+  return reportToStats(parseModelReport(stdout))
+}
+
+// tokscale scans the whole database whatever the date filter, so v4+ uses one
+// `graph` run for all periods; v3 falls back to `models`, one period at a time.
+export async function fetchAllPeriodStats(
+  options?: { openCodeOnly?: boolean },
+  now: Date = new Date(),
+): Promise<PeriodStatsMap> {
+  const version = getVersion()
+  if (!version || !versionAtLeast(version, [4, 0, 0])) {
+    const stats = {} as PeriodStatsMap
+    for (const period of TIME_PERIODS) stats[period] = await fetchPeriodStats(period, options)
+    return stats
+  }
+
+  const ranges = periodRanges(now)
+  const since = ranges.week.start < ranges.month.start ? ranges.week.start : ranges.month.start
+  const stdout = await runTokscale(["graph", "--since", since, "--no-spinner", ...clientArgs(options?.openCodeOnly)])
+  return graphToStats(parseGraphReport(stdout), now)
+}
+
+function toLocalDate(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+// Same windows as tokscale's --today, --week (last 7 days) and --month flags.
+export function periodRanges(now: Date): Record<TimePeriod, { start: string; end: string }> {
+  const end = toLocalDate(now)
+  const y = now.getFullYear()
+  const m = now.getMonth()
+  return {
+    today: { start: end, end },
+    week: { start: toLocalDate(new Date(y, m, now.getDate() - 6)), end },
+    month: { start: toLocalDate(new Date(y, m, 1)), end },
+  }
+}
+
+export function parseGraphReport(stdout: string): GraphReportJson {
+  if (!stdout) throw new Error("Empty output from tokscale CLI")
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    throw new Error(`Invalid JSON from tokscale CLI: ${stdout.slice(0, 100)}`)
+  }
+
+  const contributions = (parsed as Record<string, unknown>)?.contributions
+  if (!Array.isArray(contributions)) {
+    throw new Error("Invalid tokscale graph: missing contributions")
+  }
+  if (!contributions.every(isContribution)) {
+    throw new Error("Invalid tokscale graph: unexpected contribution fields")
+  }
+  return parsed as GraphReportJson
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value)
+}
+
+function isContribution(value: unknown): boolean {
+  const day = value as Partial<GraphContributionJson> | null
+  const b = day?.tokenBreakdown
+  return (
+    typeof day?.date === "string" &&
+    isFiniteNumber(day.totals?.cost) &&
+    isFiniteNumber(day.totals?.messages) &&
+    [b?.input, b?.output, b?.cacheRead, b?.cacheWrite].every(isFiniteNumber)
+  )
+}
+
+export function graphToStats(report: GraphReportJson, now: Date): PeriodStatsMap {
+  const ranges = periodRanges(now)
+  const fetchedAt = Date.now()
+  const stats = {} as PeriodStatsMap
+  for (const period of TIME_PERIODS) {
+    const { start, end } = ranges[period]
+    const totals: PeriodStats = { totalTokens: 0, totalCost: 0, totalMessages: 0, fetchedAt }
+    for (const day of report.contributions) {
+      if (day.date < start || day.date > end) continue
+      const b = day.tokenBreakdown
+      totals.totalTokens += b.input + b.output + b.cacheRead + b.cacheWrite
+      totals.totalCost += day.totals.cost
+      totals.totalMessages += day.totals.messages
+    }
+    stats[period] = totals
+  }
+  return stats
+}
+
+function isPeriodStats(value: unknown): value is PeriodStats {
+  const stats = value as PeriodStats | null
+  return (
+    isFiniteNumber(stats?.fetchedAt) &&
+    isFiniteNumber(stats.totalTokens) &&
+    isFiniteNumber(stats.totalCost) &&
+    isFiniteNumber(stats.totalMessages)
+  )
+}
+
+export function isPeriodStatsMap(value: unknown): value is PeriodStatsMap {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    TIME_PERIODS.every((period) => isPeriodStats((value as Record<string, unknown>)[period]))
+  )
 }
 
 export function parseModelReport(stdout: string): ModelReportJson {
