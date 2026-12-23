@@ -102,7 +102,7 @@ All options are optional, and the option names and values are the same on openco
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `refreshInterval` | `number` | `60` | Seconds between data refreshes |
+| `refreshInterval` | `number` | `60` | Seconds between data refreshes (5 to 86400; invalid values fall back to 60) |
 | `showOpenCodeOnly` | `boolean` | `true` | Only count opencode usage. Set `false` for all AI clients |
 
 ## Step 2: Restart opencode
@@ -146,3 +146,4 @@ If there is no usage data yet, values show as `—`.
    - opencode v2: `rm -rf ~/.cache/opencode/npm/opencode-tokscale@*`
 
    Do not delete `~/.cache/opencode/` itself; it also holds other plugins and model data.
+4. Optionally delete the stats cache shared between opencode instances: `rm -rf ~/.cache/opencode-tokscale` (or `$XDG_CACHE_HOME/opencode-tokscale` if set)

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest"
-import type { ModelReportJson, PeriodStats } from "../types"
+import type { GraphReportJson, ModelReportJson, PeriodStats } from "../types"
 
 const validReport: ModelReportJson = {
   groupBy: "client,model",
@@ -17,12 +17,20 @@ const validReportJson = JSON.stringify(validReport)
 
 vi.mock("child_process", () => ({
   execFile: vi.fn(),
+  spawn: vi.fn(),
 }))
 
-import { execFile } from "child_process"
+import { EventEmitter } from "events"
+import { execFile, spawn, type ChildProcess } from "child_process"
 import {
   detectTokscale,
+  fetchAllPeriodStats,
   fetchPeriodStats,
+  graphToStats,
+  isPeriodStatsMap,
+  killRunningTokscale,
+  parseGraphReport,
+  periodRanges,
   getVersion,
   parseModelReport,
   parseVersion,
@@ -33,6 +41,43 @@ import {
 } from "../tokscale"
 
 const mockExecFile = vi.mocked(execFile)
+const mockSpawn = vi.mocked(spawn)
+
+type FakeChild = EventEmitter & { pid: number; stdout: EventEmitter & { setEncoding: ReturnType<typeof vi.fn> }; stderr: EventEmitter; kill: ReturnType<typeof vi.fn> }
+
+function fakeChild(): FakeChild {
+  return Object.assign(new EventEmitter(), {
+    pid: 4242,
+    stdout: Object.assign(new EventEmitter(), { setEncoding: vi.fn() }),
+    stderr: new EventEmitter(),
+    kill: vi.fn(),
+  })
+}
+
+/**
+ * Serve spawn() from the current execFile mock implementation, so the helpers
+ * above configure both detection probes and tokscale runs.
+ */
+function spawnViaExecFile(cmd: string, args: readonly string[], opts: object): ChildProcess {
+  const child = fakeChild()
+  const impl = mockExecFile.getMockImplementation() as Function
+  impl(cmd, args, opts, (error: (Error & { code?: unknown }) | null, stdout: string) => {
+    setTimeout(() => {
+      if (error?.code === "ENOENT") {
+        child.emit("error", error)
+        return
+      }
+      if (error) {
+        child.stderr.emit("data", Buffer.from(error.message))
+        child.emit("close", 1, null)
+        return
+      }
+      child.stdout.emit("data", stdout)
+      child.emit("close", 0, null)
+    })
+  })
+  return child as unknown as ChildProcess
+}
 
 function mockExecFileSuccess(stdout: string) {
   mockExecFile.mockImplementation((_cmd, _args, _opts, cb) => {
@@ -96,6 +141,7 @@ function mockRunners(available: string[], versions: Record<string, string | Erro
 beforeEach(() => {
   vi.clearAllMocks()
   resetDetectionCache()
+  mockSpawn.mockImplementation(spawnViaExecFile as unknown as typeof spawn)
 })
 
 describe("parseVersion", () => {
@@ -209,11 +255,10 @@ describe("runner fallback", () => {
     expect(getVersion()).toEqual([4, 17, 0])
 
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "bunx",
       ["tokscale@latest", "models", "--json", "--today", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -222,11 +267,10 @@ describe("runner fallback", () => {
     expect(await detectTokscale()).toBe(true)
 
     await fetchPeriodStats("week")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "npx",
       ["-y", "tokscale@latest", "models", "--json", "--week", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -237,11 +281,10 @@ describe("runner fallback", () => {
     })
     expect(await detectTokscale()).toBe(true)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "bunx",
       expect.arrayContaining(["tokscale@latest", "models"]),
-      expect.any(Object),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -252,11 +295,10 @@ describe("runner fallback", () => {
     })
     expect(await detectTokscale()).toBe(true)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenLastCalledWith(
+    expect(mockSpawn).toHaveBeenLastCalledWith(
       "npx",
       expect.arrayContaining(["-y", "tokscale@latest", "models"]),
-      expect.any(Object),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -302,11 +344,10 @@ describe("fetchPeriodStats", () => {
 
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "-c", "opencode"],
-      expect.objectContaining({ timeout: 15000, maxBuffer: 1024 * 1024 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -318,11 +359,10 @@ describe("fetchPeriodStats", () => {
 
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "--opencode"],
-      expect.objectContaining({ timeout: 15000, maxBuffer: 1024 * 1024 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -330,22 +370,20 @@ describe("fetchPeriodStats", () => {
     // No detectTokscale() called → version is null
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today")
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner", "--opencode"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
   it("passes CLI args without client filter when openCodeOnly=false", async () => {
     mockExecFileSuccess(validReportJson)
     await fetchPeriodStats("today", { openCodeOnly: false })
-    expect(mockExecFile).toHaveBeenCalledWith(
+    expect(mockSpawn).toHaveBeenCalledWith(
       "tokscale",
       ["models", "--json", "--today", "--no-spinner"],
-      expect.objectContaining({ timeout: 15000 }),
-      expect.any(Function),
+      expect.objectContaining({ detached: true }),
     )
   })
 
@@ -383,6 +421,76 @@ describe("fetchPeriodStats", () => {
     const error = Object.assign(new Error("timeout"), { code: "ETIMEDOUT" as unknown as number })
     mockExecFileError(error)
     await expect(fetchPeriodStats("today")).rejects.toThrow()
+  })
+
+  it.skipIf(process.platform === "win32")("kills the whole process group when the run times out", async () => {
+    vi.useFakeTimers()
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      const assertion = expect(result).rejects.toThrow("timed out after 45s")
+      await vi.advanceTimersByTimeAsync(45_000)
+      await assertion
+      expect(kill).toHaveBeenCalledWith(-4242, "SIGTERM")
+    } finally {
+      kill.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("escalates to SIGKILL when the group ignores SIGTERM", async () => {
+    vi.useFakeTimers()
+    mockSpawn.mockReturnValue(fakeChild() as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true)
+    try {
+      const assertion = expect(fetchPeriodStats("today")).rejects.toThrow("timed out")
+      await vi.advanceTimersByTimeAsync(45_000)
+      expect(kill).toHaveBeenLastCalledWith(-4242, "SIGTERM")
+      await vi.advanceTimersByTimeAsync(5_000)
+      await assertion
+      expect(kill).toHaveBeenLastCalledWith(-4242, "SIGKILL")
+    } finally {
+      kill.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("kills in-flight runs on killRunningTokscale", async () => {
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      killRunningTokscale()
+      await expect(result).rejects.toThrow("exited with SIGTERM")
+      expect(kill).toHaveBeenCalledWith(-4242, "SIGTERM")
+    } finally {
+      kill.mockRestore()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")("fails when output exceeds the size cap", async () => {
+    const child = fakeChild()
+    mockSpawn.mockReturnValue(child as unknown as ChildProcess)
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      child.emit("close", null, "SIGTERM")
+      return true
+    })
+    try {
+      const result = fetchPeriodStats("today")
+      child.stdout.emit("data", "x".repeat(1024 * 1024 + 1))
+      await expect(result).rejects.toThrow("output exceeded 1MB")
+    } finally {
+      kill.mockRestore()
+    }
   })
 
   it("throws TokscaleNotFoundError and resets detection cache on ENOENT", async () => {
@@ -434,5 +542,136 @@ describe("reportToStats", () => {
     expect(stats.totalMessages).toBe(456)
     expect(stats.fetchedAt).toBeTypeOf("number")
     expect(stats.fetchedAt).toBeGreaterThan(0)
+  })
+})
+
+function day(date: string, input: number, cost: number, messages: number) {
+  return {
+    date,
+    totals: { tokens: input + 10, cost, messages },
+    tokenBreakdown: { input, output: 4, cacheRead: 3, cacheWrite: 2, reasoning: 1 },
+  }
+}
+
+// 2026-12-03 local: the 7-day window (11-27..12-03) crosses the month start.
+const NOW = new Date(2026, 11, 3, 15, 0, 0)
+
+const graphReport: GraphReportJson = {
+  contributions: [
+    day("2026-11-26", 1000, 100, 100),
+    day("2026-11-27", 1, 1, 1),
+    day("2026-11-30", 10, 2, 2),
+    day("2026-12-01", 100, 4, 4),
+    day("2026-12-03", 1000, 8, 8),
+  ],
+}
+
+describe("periodRanges", () => {
+  it("matches tokscale's --today, --week (last 7 days) and --month windows", () => {
+    expect(periodRanges(NOW)).toEqual({
+      today: { start: "2026-12-03", end: "2026-12-03" },
+      week: { start: "2026-11-27", end: "2026-12-03" },
+      month: { start: "2026-12-01", end: "2026-12-03" },
+    })
+  })
+})
+
+describe("periodRanges across boundaries", () => {
+  it("starts the week in the previous year in early January", () => {
+    expect(periodRanges(new Date(2027, 0, 2)).week).toEqual({ start: "2026-12-27", end: "2027-01-02" })
+    expect(periodRanges(new Date(2027, 0, 2)).month).toEqual({ start: "2027-01-01", end: "2027-01-02" })
+  })
+
+  it("handles February in leap and non-leap years", () => {
+    expect(periodRanges(new Date(2028, 2, 1)).week.start).toBe("2028-02-24")
+    expect(periodRanges(new Date(2027, 2, 1)).week.start).toBe("2027-02-23")
+  })
+})
+
+describe("graphToStats", () => {
+  it("sums input, output and cache tokens per window, excluding reasoning", () => {
+    const stats = graphToStats(graphReport, NOW)
+    expect(stats.today).toMatchObject({ totalTokens: 1009, totalCost: 8, totalMessages: 8 })
+    expect(stats.week).toMatchObject({ totalTokens: 1 + 10 + 100 + 1000 + 4 * 9, totalCost: 15, totalMessages: 15 })
+    expect(stats.month).toMatchObject({ totalTokens: 100 + 1000 + 2 * 9, totalCost: 12, totalMessages: 12 })
+  })
+
+  it("returns zero totals for periods without contributions", () => {
+    const stats = graphToStats({ contributions: [] }, NOW)
+    expect(stats.today).toMatchObject({ totalTokens: 0, totalCost: 0, totalMessages: 0 })
+  })
+})
+
+describe("parseGraphReport", () => {
+  it("rejects empty output, invalid JSON and missing contributions", () => {
+    expect(() => parseGraphReport("")).toThrow()
+    expect(() => parseGraphReport("{oops")).toThrow()
+    expect(() => parseGraphReport(JSON.stringify({ meta: {} }))).toThrow("missing contributions")
+  })
+
+  it("rejects contributions with missing or non-numeric fields", () => {
+    const { cacheWrite: _, ...breakdown } = day("2026-12-03", 1, 1, 1).tokenBreakdown
+    const missing = { ...day("2026-12-03", 1, 1, 1), tokenBreakdown: breakdown }
+    expect(() => parseGraphReport(JSON.stringify({ contributions: [missing] }))).toThrow("unexpected contribution")
+    expect(() => parseGraphReport(JSON.stringify({ contributions: [{ date: "2026-12-03" }] }))).toThrow()
+  })
+})
+
+describe("isPeriodStatsMap", () => {
+  it("requires valid stats for every period", () => {
+    const stats = graphToStats(graphReport, NOW)
+    expect(isPeriodStatsMap(stats)).toBe(true)
+    expect(isPeriodStatsMap({ today: stats.today, week: stats.week })).toBe(false)
+    expect(isPeriodStatsMap(null)).toBe(false)
+    expect(isPeriodStatsMap({ ...stats, today: { ...stats.today, totalCost: NaN } })).toBe(false)
+  })
+})
+
+describe("fetchAllPeriodStats", () => {
+  it("runs a single graph scan on v4+ covering the month and the last 7 days", async () => {
+    mockDetectSequence("tokscale 4.18.0")
+    await detectTokscale()
+    vi.clearAllMocks()
+    mockExecFileSuccess(JSON.stringify(graphReport))
+
+    const stats = await fetchAllPeriodStats(undefined, NOW)
+
+    expect(mockSpawn).toHaveBeenCalledTimes(1)
+    expect(mockSpawn.mock.calls[0][1]).toEqual(["graph", "--since", "2026-11-27", "--no-spinner", "-c", "opencode"])
+    expect(stats.week.totalCost).toBe(15)
+  })
+
+  it("starts the graph at the month start when it precedes the 7-day window", async () => {
+    mockDetectSequence("tokscale 4.18.0")
+    await detectTokscale()
+    vi.clearAllMocks()
+    mockExecFileSuccess(JSON.stringify(graphReport))
+
+    await fetchAllPeriodStats({ openCodeOnly: false }, new Date(2026, 11, 20))
+
+    expect(mockSpawn.mock.calls[0][1]).toEqual(["graph", "--since", "2026-12-01", "--no-spinner"])
+  })
+
+  it("falls back to one models run per period, sequentially, below v4", async () => {
+    mockDetectSequence("tokscale 3.1.3")
+    await detectTokscale()
+    vi.clearAllMocks()
+    let running = 0
+    let maxRunning = 0
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) => {
+      running++
+      maxRunning = Math.max(maxRunning, running)
+      setTimeout(() => {
+        running--
+        ;(cb as Function)(null, validReportJson, "")
+      }, 5)
+      return {} as ReturnType<typeof execFile>
+    })
+
+    const stats = await fetchAllPeriodStats(undefined, NOW)
+
+    expect(mockSpawn.mock.calls.map((c) => (c[1] as string[])[2])).toEqual(["--today", "--week", "--month"])
+    expect(maxRunning).toBe(1)
+    expect(stats.month.totalMessages).toBe(456)
   })
 })

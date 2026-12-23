@@ -71,7 +71,7 @@ Shown in opencode v1 form. On opencode v2, put the same object (without `enabled
 
 | Option | Default | Description |
 |---|---|---|
-| `refreshInterval` | `60` | Seconds between data refreshes |
+| `refreshInterval` | `60` | Seconds between data refreshes (5 to 86400; invalid values fall back to 60) |
 | `showOpenCodeOnly` | `true` | Show only opencode usage. Set `false` for all clients. Automatically uses `-c opencode` on tokscale v4+ or `--opencode` on v3 |
 | `tokenColor` | `#0073FF` | Color of the "Tokscale" title and token count values |
 | `costColor` | theme muted | Color of cost values (e.g., `$0.00`) and placeholder states (`...`, `err`, `—`) |
@@ -79,15 +79,13 @@ Shown in opencode v1 form. On opencode v2, put the same object (without `enabled
 
 ## How It Works
 
-Shells out to `tokscale models --json` with `--today`, `--week`, and `--month` flags. Parses the JSON. Renders totals in the sidebar. Detects the installed tokscale version at startup and uses the matching client filter flag (`-c opencode` on v4+, `--opencode` on v3).
+Runs `tokscale graph` once per refresh, covering the current month and the last 7 days, and sums the daily totals into today, this week (last 7 days) and this month. On tokscale v3 it runs `tokscale models --json` with `--today`, `--week` and `--month` one after another, with `--opencode` instead of `-c opencode`.
 
 ```
-setInterval(60s) → tokscale models --json --today -c opencode --no-spinner → parse → render
-                 → tokscale models --json --week  -c opencode --no-spinner → parse → render
-                 → tokscale models --json --month -c opencode --no-spinner → parse → render
+setInterval(60s) → tokscale graph --since <month start or 7 days ago> -c opencode --no-spinner → sum per period → render
 ```
 
-Three parallel CLI calls per refresh. tokscale processes in ~175ms thanks to its Rust core, so the sidebar stays snappy.
+Results are shared across every running opencode instance. Stats are cached in `$XDG_CACHE_HOME/opencode-tokscale/` (falling back to `~/.cache/opencode-tokscale/` on macOS/Linux and `%LOCALAPPDATA%\opencode-tokscale\` on Windows), and a lock file there keeps a single tokscale run going at a time. A refresh reuses a result younger than half the refresh interval instead of starting another scan.
 
 ## Features
 
@@ -107,7 +105,7 @@ Skip npm. Copy the source files directly:
 
 ```bash
 mkdir -p ~/.config/opencode/plugins/opencode-tokscale
-cp src/tui.tsx src/tokscale.ts src/format.ts src/types.ts \
+cp src/tui.tsx src/tokscale.ts src/shared-cache.ts src/format.ts src/types.ts \
   ~/.config/opencode/plugins/opencode-tokscale/
 ```
 
